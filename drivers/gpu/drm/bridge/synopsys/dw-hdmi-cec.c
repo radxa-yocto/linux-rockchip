@@ -4,6 +4,7 @@
  *
  * Copyright (C) 2015-2017 Russell King.
  */
+#include <linux/bitops.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -12,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_edid.h>
 #include <drm/bridge/dw_hdmi.h>
@@ -67,6 +69,10 @@ struct dw_hdmi_cec {
 	struct cec_adapter *adap;
 	struct cec_msg rx_msg;
 	unsigned int tx_status;
+	unsigned int tx_stat;		/* raw HDMI_IH_CEC_STAT0 of the last transmit */
+	unsigned long tx_deferred;	/* bit 0: failed attempt not reported yet */
+	unsigned int tx_deferred_status;
+	struct delayed_work tx_work;
 	bool tx_done;
 	bool rx_done;
 	struct cec_notifier *notify;
@@ -148,6 +154,10 @@ static irqreturn_t dw_hdmi_cec_hardirq(int irq, void *data)
 
 	dw_hdmi_write(cec, stat, HDMI_IH_CEC_STAT0);
 
+	if (stat & (CEC_STAT_ERROR_INIT | CEC_STAT_DONE | CEC_STAT_NACK |
+		    CEC_STAT_ARBLOST))
+		cec->tx_stat = stat;
+
 	if (stat & CEC_STAT_ERROR_INIT) {
 		cec->tx_status = CEC_TX_STATUS_ERROR;
 		cec->tx_done = true;
@@ -189,6 +199,29 @@ static irqreturn_t dw_hdmi_cec_hardirq(int irq, void *data)
 	return ret;
 }
 
+/*
+ * The controller does not wait for the bus when another initiator is
+ * transmitting: the attempt fails with ERROR_INIT within about a millisecond,
+ * and the CEC core spends all its retries before the other frame has ended.
+ * Report a failed attempt only once the bus is free again, that is when a
+ * frame has been received, or after DW_HDMI_CEC_BUS_WAIT_MS.
+ */
+#define DW_HDMI_CEC_BUS_WAIT_MS	100
+
+static void dw_hdmi_cec_tx_finish(struct dw_hdmi_cec *cec)
+{
+	if (test_and_clear_bit(0, &cec->tx_deferred))
+		cec_transmit_attempt_done(cec->adap, cec->tx_deferred_status);
+}
+
+static void dw_hdmi_cec_tx_work(struct work_struct *work)
+{
+	struct dw_hdmi_cec *cec = container_of(to_delayed_work(work),
+					       struct dw_hdmi_cec, tx_work);
+
+	dw_hdmi_cec_tx_finish(cec);
+}
+
 static irqreturn_t dw_hdmi_cec_thread(int irq, void *data)
 {
 	struct cec_adapter *adap = data;
@@ -196,12 +229,28 @@ static irqreturn_t dw_hdmi_cec_thread(int irq, void *data)
 
 	if (cec->tx_done) {
 		cec->tx_done = false;
-		cec_transmit_attempt_done(adap, cec->tx_status);
+		if (cec->tx_status == CEC_TX_STATUS_ERROR ||
+		    cec->tx_status == CEC_TX_STATUS_ARB_LOST) {
+			dev_dbg(cec->dev,
+				"tx attempt failed, stat 0x%02x: retry when the bus is free\n",
+				cec->tx_stat);
+			cec->tx_deferred_status = cec->tx_status;
+			set_bit(0, &cec->tx_deferred);
+			mod_delayed_work(system_wq, &cec->tx_work,
+					 msecs_to_jiffies(DW_HDMI_CEC_BUS_WAIT_MS));
+		} else {
+			cec_transmit_attempt_done(adap, cec->tx_status);
+		}
 	}
 	if (cec->rx_done) {
 		cec->rx_done = false;
 		smp_rmb();
 		cec_received_msg(adap, &cec->rx_msg);
+		/* another initiator finished its frame: the bus is free */
+		if (test_bit(0, &cec->tx_deferred)) {
+			cancel_delayed_work(&cec->tx_work);
+			dw_hdmi_cec_tx_finish(cec);
+		}
 	}
 	return IRQ_HANDLED;
 }
@@ -211,6 +260,9 @@ static int dw_hdmi_cec_enable(struct cec_adapter *adap, bool enable)
 	struct dw_hdmi_cec *cec = cec_get_drvdata(adap);
 
 	if (!enable) {
+		/* called with the adapter lock held: do not wait for the work */
+		cancel_delayed_work(&cec->tx_work);
+		clear_bit(0, &cec->tx_deferred);
 		dw_hdmi_write(cec, 0, HDMI_CEC_POLARITY);
 
 		if (cec->wake_en && cec->standby_en) {
@@ -449,6 +501,7 @@ static int dw_hdmi_cec_probe(struct platform_device *pdev)
 	cec->hdmi = data->hdmi;
 
 	mutex_init(&cec->wake_lock);
+	INIT_DELAYED_WORK(&cec->tx_work, dw_hdmi_cec_tx_work);
 
 	platform_set_drvdata(pdev, cec);
 
@@ -533,6 +586,7 @@ static int dw_hdmi_cec_remove(struct platform_device *pdev)
 {
 	struct dw_hdmi_cec *cec = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&cec->tx_work);
 	cec_notifier_cec_adap_unregister(cec->notify, cec->adap);
 	cec_unregister_adapter(cec->adap);
 	misc_deregister(&cec->misc_dev);
