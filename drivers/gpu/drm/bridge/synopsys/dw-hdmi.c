@@ -377,15 +377,31 @@ static void handle_plugged_change(struct dw_hdmi *hdmi, bool plugged)
 {
 	if (hdmi->plugged_cb && hdmi->codec_dev)
 		hdmi->plugged_cb(hdmi->codec_dev, plugged);
-	if (plugged && hdmi->ddc) {
-               struct edid *edid = drm_get_edid(&hdmi->connector, hdmi->ddc);
-               if (edid) {
-                       if (hdmi->cec_notifier)
-                               cec_notifier_set_phys_addr_from_edid(
-                                       hdmi->cec_notifier, edid);
-                       kfree(edid);
-               }
-       }
+}
+
+/*
+ * Give the CEC adapter the physical address of the sink after it has been
+ * plugged in again (e.g. a TV switched off and on), without waiting for the
+ * next get_modes. Must be called without hdmi->mutex held: the DDC transfer
+ * completes through the HDMI interrupt, and the threaded handler of that
+ * same (IRQF_ONESHOT) interrupt takes hdmi->mutex, so holding it here keeps
+ * the interrupt line masked and every DDC transfer times out.
+ */
+static void dw_hdmi_update_cec_phys_addr(struct dw_hdmi *hdmi)
+{
+	struct edid *edid;
+
+	if (!hdmi->ddc || !hdmi->cec_notifier)
+		return;
+
+	edid = drm_get_edid(&hdmi->connector, hdmi->ddc);
+	if (!edid)
+		return;
+
+	mutex_lock(&hdmi->cec_notifier_mutex);
+	cec_notifier_set_phys_addr_from_edid(hdmi->cec_notifier, edid);
+	mutex_unlock(&hdmi->cec_notifier_mutex);
+	kfree(edid);
 }
 
 int dw_hdmi_set_plugged_cb(struct dw_hdmi *hdmi, hdmi_codec_plugged_cb fn,
@@ -3279,6 +3295,7 @@ static void dw_hdmi_update_phy_mask(struct dw_hdmi *hdmi)
 static enum drm_connector_status dw_hdmi_detect(struct dw_hdmi *hdmi)
 {
 	enum drm_connector_status result;
+	bool changed;
 
 	if (!hdmi->force_logo) {
 		mutex_lock(&hdmi->mutex);
@@ -3293,13 +3310,17 @@ static enum drm_connector_status dw_hdmi_detect(struct dw_hdmi *hdmi)
 
 	result = hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data);
 	mutex_lock(&hdmi->mutex);
-	if (result != hdmi->last_connector_result) {
+	changed = result != hdmi->last_connector_result;
+	if (changed) {
 		dev_dbg(hdmi->dev, "read_hpd result: %d", result);
 		handle_plugged_change(hdmi,
 				      result == connector_status_connected);
 		hdmi->last_connector_result = result;
 	}
 	mutex_unlock(&hdmi->mutex);
+
+	if (changed && result == connector_status_connected)
+		dw_hdmi_update_cec_phys_addr(hdmi);
 
 	if (result == connector_status_connected)
 		extcon_set_state_sync(hdmi->extcon, EXTCON_DISP_HDMI, true);
