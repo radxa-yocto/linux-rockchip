@@ -7710,10 +7710,16 @@ static int vop2_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_st
 		return ret;
 
 	if (!pstate->visible) {
-		DRM_ERROR("%s is invisible(src: pos[%d, %d] rect[%d x %d] dst: pos[%d, %d] rect[%d x %d]\n",
-			  plane->name, pstate->src_x >> 16, pstate->src_y >> 16, pstate->src_w >> 16,
-			  pstate->src_h >> 16, pstate->crtc_x, pstate->crtc_y, pstate->crtc_w,
-			  pstate->crtc_h);
+		/*
+		 * Not an error: userspace may hide a plane with a zero-sized or
+		 * off-screen destination (Kodi does it with its GUI plane while a
+		 * video starts, on every frame).
+		 */
+		drm_dbg_atomic(plane->dev,
+			       "%s is invisible(src: pos[%d, %d] rect[%d x %d] dst: pos[%d, %d] rect[%d x %d]\n",
+			       plane->name, pstate->src_x >> 16, pstate->src_y >> 16,
+			       pstate->src_w >> 16, pstate->src_h >> 16, pstate->crtc_x,
+			       pstate->crtc_y, pstate->crtc_w, pstate->crtc_h);
 		return 0;
 	}
 
